@@ -11,140 +11,231 @@ on:
         required: false
         type: boolean
         default: false
+  pull_request:
+    paths:
+      - '.github/workflows/**'
 
 permissions:
   contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   sync-and-compress:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Install dependencies and UPX
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y curl jq tar xz-utils
-          
-          # Install latest UPX 5.x
-          UPX_VER=$(curl -sL https://api.github.com/repos/upx/upx/releases/latest | jq -r .tag_name | sed 's/^v//')
-          echo "Installing UPX version ${UPX_VER}..."
-          curl -sL "https://github.com/upx/upx/releases/download/v${UPX_VER}/upx-${UPX_VER}-amd64_linux.tar.xz" | sudo tar -xJ --strip-components=1 -C /usr/local/bin "upx-${UPX_VER}-amd64_linux/upx"
-          upx --version
-
       - name: Check upstream versions
         id: check_versions
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ github.event.inputs.force }}
         run: |
-          NB_TAG=$(curl -sL https://api.github.com/repos/netbirdio/netbird/releases/latest | jq -r .tag_name)
-          DS_TAG=$(curl -sL https://api.github.com/repos/fev125/dstatus/releases/latest | jq -r .tag_name)
-          
-          if [ -z "$NB_TAG" ] || [ "$NB_TAG" = "null" ]; then
+          set -euo pipefail
+
+          if ! command -v curl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y curl jq
+          fi
+
+          gh_api_get() {
+            local url="$1"
+            local auth_args=()
+            if [ -n "${GITHUB_TOKEN:-}" ]; then
+              auth_args=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+            fi
+            curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              ${auth_args[@]+"${auth_args[@]}"} \
+              "$url"
+          }
+
+          NB_JSON=$(gh_api_get "https://api.github.com/repos/netbirdio/netbird/releases/latest")
+          NB_TAG=$(printf '%s' "$NB_JSON" | jq -r '.tag_name // empty')
+
+          DS_JSON=$(gh_api_get "https://api.github.com/repos/fev125/dstatus/releases/latest")
+          DS_TAG=$(printf '%s' "$DS_JSON" | jq -r '.tag_name // empty')
+
+          if [ -z "$NB_TAG" ]; then
             echo "::error::Failed to fetch NetBird latest release tag"
             exit 1
           fi
-          if [ -z "$DS_TAG" ] || [ "$DS_TAG" = "null" ]; then
+          if [ -z "$DS_TAG" ]; then
             echo "::error::Failed to fetch DStatus latest release tag"
             exit 1
           fi
-          
+
           echo "Current upstream NetBird: $NB_TAG"
           echo "Current upstream DStatus: $DS_TAG"
-          
-          echo "nb_tag=$NB_TAG" >> $GITHUB_OUTPUT
-          echo "nb_ver=${NB_TAG#v}" >> $GITHUB_OUTPUT
-          echo "ds_tag=$DS_TAG" >> $GITHUB_OUTPUT
-          
+
+          echo "nb_tag=$NB_TAG" >> "$GITHUB_OUTPUT"
+          echo "nb_ver=${NB_TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "ds_tag=$DS_TAG" >> "$GITHUB_OUTPUT"
+
           OLD_NB=""
           OLD_DS=""
           if [ -f "versions.json" ]; then
             OLD_NB=$(jq -r '.netbird // empty' versions.json)
             OLD_DS=$(jq -r '.dstatus // empty' versions.json)
           fi
-          
+
           echo "Recorded NetBird: $OLD_NB"
           echo "Recorded DStatus: $OLD_DS"
-          
-          FORCE="${{ github.event.inputs.force }}"
-          if [ "$FORCE" = "true" ] || [ "$NB_TAG" != "$OLD_NB" ] || [ "$DS_TAG" != "$OLD_DS" ]; then
-            echo "need_update=true" >> $GITHUB_OUTPUT
+
+          if [ "${FORCE:-}" = "true" ] || [ "$NB_TAG" != "$OLD_NB" ] || [ "$DS_TAG" != "$OLD_DS" ]; then
+            echo "Need update: true"
+            echo "need_update=true" >> "$GITHUB_OUTPUT"
           else
-            echo "need_update=false" >> $GITHUB_OUTPUT
+            echo "Need update: false"
+            echo "need_update=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Download, Extract and Compress Binaries
-        if: steps.check_versions.outputs.need_update == 'true'
+      - name: Install dependencies and UPX
+        if: steps.check_versions.outputs.need_update == 'true' || github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          NB_TAG="${{ steps.check_versions.outputs.nb_tag }}"
-          NB_VER="${{ steps.check_versions.outputs.nb_ver }}"
-          DS_TAG="${{ steps.check_versions.outputs.ds_tag }}"
-          
+          set -euo pipefail
+
+          missing_pkgs=()
+          command -v curl >/dev/null 2>&1 || missing_pkgs+=(curl)
+          command -v jq >/dev/null 2>&1 || missing_pkgs+=(jq)
+          command -v tar >/dev/null 2>&1 || missing_pkgs+=(tar)
+          command -v xz >/dev/null 2>&1 || missing_pkgs+=(xz-utils)
+          if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y "${missing_pkgs[@]}"
+          fi
+
+          # Install latest UPX 5.x (use authenticated GitHub API to avoid rate limits)
+          auth_args=()
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            auth_args=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+          fi
+
+          UPX_RELEASE_JSON=$(curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            ${auth_args[@]+"${auth_args[@]}"} \
+            "https://api.github.com/repos/upx/upx/releases/latest")
+
+          UPX_TAG=$(printf '%s' "$UPX_RELEASE_JSON" | jq -r '.tag_name // empty')
+          UPX_VER="${UPX_TAG#v}"
+          UPX_URL=$(printf '%s' "$UPX_RELEASE_JSON" | jq -r '[.assets[] | select(.name | test("amd64_linux\\.tar\\.xz$")) | .browser_download_url][0] // empty')
+
+          if [ -z "$UPX_VER" ]; then
+            echo "::error::Failed to fetch latest UPX release version"
+            exit 1
+          fi
+          if [ -z "$UPX_URL" ]; then
+            UPX_URL="https://github.com/upx/upx/releases/download/${UPX_TAG}/upx-${UPX_VER}-amd64_linux.tar.xz"
+          fi
+
+          echo "Installing UPX version ${UPX_VER}..."
+          TMP_UPX_TAR=$(mktemp)
+          trap 'rm -f "$TMP_UPX_TAR"' EXIT
+          curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused "$UPX_URL" -o "$TMP_UPX_TAR"
+          sudo tar -xJf "$TMP_UPX_TAR" --strip-components=1 -C /usr/local/bin "upx-${UPX_VER}-amd64_linux/upx"
+          upx --version
+
+      - name: Download, Extract and Compress Binaries
+        if: steps.check_versions.outputs.need_update == 'true' || github.event_name == 'pull_request'
+        env:
+          NB_TAG: ${{ steps.check_versions.outputs.nb_tag }}
+          NB_VER: ${{ steps.check_versions.outputs.nb_ver }}
+          DS_TAG: ${{ steps.check_versions.outputs.ds_tag }}
+        run: |
+          set -euo pipefail
+
+          rm -rf dist build_tmp
           mkdir -p dist build_tmp
-          
+
+          download_file() {
+            local url="$1"
+            local out="$2"
+            curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused "$url" -o "$out"
+          }
+
           echo "=== [1/4] Downloading NetBird ARMv6 ==="
-          curl -sL "https://github.com/netbirdio/netbird/releases/download/${NB_TAG}/netbird_${NB_VER}_linux_armv6.tar.gz" | tar -xz -C build_tmp netbird
+          download_file "https://github.com/netbirdio/netbird/releases/download/${NB_TAG}/netbird_${NB_VER}_linux_armv6.tar.gz" build_tmp/netbird_armv6.tar.gz
+          tar -xzf build_tmp/netbird_armv6.tar.gz -C build_tmp netbird
           mv build_tmp/netbird dist/netbird_linux_armv6
-          
+
           echo "=== [2/4] Downloading NetBird MIPSEL Softfloat ==="
-          curl -sL "https://github.com/netbirdio/netbird/releases/download/${NB_TAG}/netbird_${NB_VER}_linux_mipsle_softfloat.tar.gz" | tar -xz -C build_tmp netbird
+          download_file "https://github.com/netbirdio/netbird/releases/download/${NB_TAG}/netbird_${NB_VER}_linux_mipsle_softfloat.tar.gz" build_tmp/netbird_mipsle.tar.gz
+          tar -xzf build_tmp/netbird_mipsle.tar.gz -C build_tmp netbird
           mv build_tmp/netbird dist/netbird_linux_mipsle
-          
+
           echo "=== [3/4] Downloading DStatus ARM7 ==="
-          curl -sL "https://github.com/fev125/dstatus/releases/download/${DS_TAG}/dstatus-agent_linux_arm7" -o dist/dstatus-agent_linux_arm7
-          
+          download_file "https://github.com/fev125/dstatus/releases/download/${DS_TAG}/dstatus-agent_linux_arm7" dist/dstatus-agent_linux_arm7
+
           echo "=== [4/4] Downloading DStatus MIPSEL ==="
-          curl -sL "https://github.com/fev125/dstatus/releases/download/${DS_TAG}/dstatus-agent_linux_mipsle" -o dist/dstatus-agent_linux_mipsle
-          
+          download_file "https://github.com/fev125/dstatus/releases/download/${DS_TAG}/dstatus-agent_linux_mipsle" dist/dstatus-agent_linux_mipsle
+
           chmod +x dist/*
-          
+
           echo "=== Original Binary Sizes ==="
           ls -lh dist/
-          
+
           echo "=== UPX Extreme Compression (--best --lzma) ==="
           upx --best --lzma dist/netbird_linux_armv6
           upx --best --lzma dist/netbird_linux_mipsle
           upx --best --lzma dist/dstatus-agent_linux_arm7
           upx --best --lzma dist/dstatus-agent_linux_mipsle
-          
+
           echo "=== Compressed Binary Sizes ==="
           ls -lh dist/
-          
+
           cd dist
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
           cd ..
 
       - name: Update versions.json in repository
-        if: steps.check_versions.outputs.need_update == 'true'
+        if: steps.check_versions.outputs.need_update == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          NB_TAG: ${{ steps.check_versions.outputs.nb_tag }}
+          DS_TAG: ${{ steps.check_versions.outputs.ds_tag }}
         run: |
-          NB_TAG="${{ steps.check_versions.outputs.nb_tag }}"
-          DS_TAG="${{ steps.check_versions.outputs.ds_tag }}"
-          
+          set -euo pipefail
+
           jq -n --arg nb "$NB_TAG" --arg ds "$DS_TAG" \
             '{"netbird": $nb, "dstatus": $ds, "updated_at": (now | todate)}' > versions.json
-          
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add versions.json
-          git commit -m "chore(sync): update upstream versions NetBird ${NB_TAG}, DStatus ${DS_TAG}" || true
-          git push origin main
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(sync): update upstream versions NetBird ${NB_TAG}, DStatus ${DS_TAG}"
+            git push origin main
+          fi
 
       - name: Publish GitHub Release (latest)
-        if: steps.check_versions.outputs.need_update == 'true'
+        if: steps.check_versions.outputs.need_update == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NB_TAG: ${{ steps.check_versions.outputs.nb_tag }}
+          DS_TAG: ${{ steps.check_versions.outputs.ds_tag }}
         run: |
-          NB_TAG="${{ steps.check_versions.outputs.nb_tag }}"
-          DS_TAG="${{ steps.check_versions.outputs.ds_tag }}"
+          set -euo pipefail
+
           RELEASE_TITLE="NetBird ${NB_TAG} | DStatus ${DS_TAG}"
+          UPX_VERSION_OUTPUT=$(upx --version)
+          UPX_VERSION_LINE="${UPX_VERSION_OUTPUT%%$'\n'*}"
+          CHECKSUMS=$(cat dist/SHA256SUMS)
           RELEASE_NOTES=$(cat << EOF
           ## OpenWrt RAM-Mode Pre-compressed Binaries
 
           - **NetBird**: \`${NB_TAG}\`
           - **DStatus**: \`${DS_TAG}\`
-          - **UPX Version**: $(upx --version | head -n 1)
+          - **UPX Version**: ${UPX_VERSION_LINE}
 
           ### Supported Architectures
           * **ARMv7 / ARMv6** (e.g. Xiaomi CR8809, IPQ50xx):
@@ -156,21 +247,21 @@ jobs:
 
           ### Checksums
           \`\`\`
-          $(cat dist/SHA256SUMS)
+          ${CHECKSUMS}
           \`\`\`
           EOF
           )
-          
+
           # Release to latest tag
           gh release delete latest --yes 2>/dev/null || true
           git tag -d latest 2>/dev/null || true
           git push origin :refs/tags/latest 2>/dev/null || true
-          
+
           gh release create latest dist/* \
             --title "${RELEASE_TITLE} (latest)" \
             --notes "${RELEASE_NOTES}" \
             --latest
-          
+
           # Also tag specific version
           VERSION_TAG="nb-${NB_TAG#v}_ds-${DS_TAG#agent-}"
           gh release delete "${VERSION_TAG}" --yes 2>/dev/null || true
